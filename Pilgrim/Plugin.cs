@@ -646,12 +646,178 @@ namespace EnvReporter
         {
             if (IsRitualKnown(player, key)) return;
             player.m_customData[$"ath_known_{key}"] = "1";
-            if (!Cfg.Rituals.Items.TryGetValue(key, out var r)) return;
+            // Known-ness tracks the OFFERING (key), but the discovery message must describe what the
+            // offering actually DOES — i.e. σ(key)'s effect, not the un-remapped one.
+            var sigma = RitualPermutation();
+            string effectKey = sigma.TryGetValue(key, out var ek) ? ek : key;
+            if (!Cfg.Rituals.Items.TryGetValue(effectKey, out var r)) return;
             player.Message(MessageHud.MessageType.TopLeft,
                 $"<color=orange>Ritual discovered:</color> {r.HoverText}");
             var centerMsg = $"<color=orange>Ritual discovered</color>\n{r.HoverText}\nOffer <color=yellow>{itemDisplayName}</color> at a burning campfire.";
             MessageHudTimerPatch.ExtendNextCenter = true;
             player.Message(MessageHud.MessageType.Center, centerMsg);
+        }
+
+        // ── Ritual remap (randomized item↔effect mapping) ────────────────────────
+        // σ is a permutation over the DISTINCT ritual keys. An offering still resolves
+        // item→key via RitualItemMap first, then σ(key) picks which effect fires — so the
+        // four multi-ingredient keys (tree_stand, seek_dungeon, restore_power, bountiful)
+        // need no special-casing. σ is derived deterministically from worldUID ^ generation,
+        // so every client computes the same mapping; only the generation int needs replicating.
+        //
+        // MASTER SWITCH is Cfg.Rituals.RandomizeMapping (default off → σ identity → zero behavior
+        // change). When ON, a fresh world is already randomized from its seed (generation 0);
+        // pilgrim_shuffle_ritual_map increments the generation to reroll.
+        internal const string RitualGenPlayerKey = "ath_ritual_gen";         // per-player stamp of the gen they learned under
+        internal const int    RitualGenIdentity  = -1;                       // sentinel: default (un-randomized) mapping
+
+        // Authoritative in-memory generation used by σ. On the server it is loaded from the sidecar
+        // file; on clients it is supplied by the server via the Pilgrim_RitualGen / Pilgrim_RitualForget RPCs.
+        internal static int RitualGeneration;
+
+        // Distinct ritual keys in RitualItemMap order (the permutation domain).
+        internal static System.Collections.Generic.List<string> RitualKeys()
+        {
+            var seen = new System.Collections.Generic.HashSet<string>();
+            var keys = new System.Collections.Generic.List<string>();
+            foreach (var (_, _, key, _) in RitualItemMap)
+                if (seen.Add(key)) keys.Add(key);
+            return keys;
+        }
+
+        // Deterministic seed for σ. Ties the mapping to the world so a seed reproduces it.
+        static int RitualShuffleSeed()
+        {
+            long worldUid = ZNet.instance != null ? ZNet.instance.GetWorldUID() : 0L;
+            return unchecked((int)(worldUid ^ ((long)RitualGeneration * 0x9E3779B1L)));
+        }
+
+        // σ: ingredient key → effect key. Identity when the feature is disabled. The permutation
+        // domain is the ENABLED rituals only, so a disabled ritual neither provides nor receives an
+        // effect slot — every offering maps to an enabled effect.
+        internal static System.Collections.Generic.Dictionary<string, string> RitualPermutation()
+        {
+            var items = Cfg.Rituals.Items;
+            var keys = RitualKeys();
+            keys.RemoveAll(k => !(items.TryGetValue(k, out var r) && r.Enabled));
+            var map = new System.Collections.Generic.Dictionary<string, string>(keys.Count);
+            // Identity when the feature is off, or when reset to the default mapping (generation < 0).
+            if (!Cfg.Rituals.RandomizeMapping || RitualGeneration < 0) { foreach (var k in keys) map[k] = k; return map; }
+            var shuffled = new System.Collections.Generic.List<string>(keys);
+            var rng = new System.Random(RitualShuffleSeed());
+            for (int i = shuffled.Count - 1; i > 0; i--)   // Fisher–Yates
+            {
+                int j = rng.Next(i + 1);
+                (shuffled[i], shuffled[j]) = (shuffled[j], shuffled[i]);
+            }
+            for (int i = 0; i < keys.Count; i++) map[keys[i]] = shuffled[i];
+            return map;
+        }
+
+        // ── Generation persistence (stored IN THE WORLD FILE) ─────────────────────────────
+        // The generation lives as a single global key "pilgrim_ritual_gen <n>" (lowercase; the
+        // value form of ZoneSystem's global keys). GlobalKeyAdd does NOT save non-enum keys to the
+        // saved set, so for persistence we also write the line into World.m_startingGlobalKeys —
+        // the list ZNet.World serializes to the .db and replays through SetStartingGlobalKeys on
+        // load. The runtime SetGlobalKey call replicates it to connected clients immediately; on a
+        // fresh join clients receive it through the normal global-key sync. Clients never persist.
+        internal const string RitualGenKey = "pilgrim_ritual_gen";   // must be lowercase (keys are lowercased)
+
+        internal static int ReadRitualGeneration()
+        {
+            var zs = ZoneSystem.instance;
+            if (zs != null && zs.GetGlobalKey(RitualGenKey, out var val) && int.TryParse(val, out var n)) return n;
+            return 0;
+        }
+
+        // Server-only: persist in the world file + replicate the new generation to clients.
+        internal static void WriteRitualGeneration(int gen)
+        {
+            var zs = ZoneSystem.instance;
+            if (zs == null) return;
+            zs.SetGlobalKey($"{RitualGenKey} {gen}");        // runtime value + replicate to peers
+            var world = ZNet.World;                          // persist in the saved world file
+            if (world != null)
+            {
+                world.m_startingGlobalKeys.RemoveAll(k =>
+                {
+                    var low = k.ToLower();
+                    return low == RitualGenKey || low.StartsWith(RitualGenKey + " ");
+                });
+                world.m_startingGlobalKeys.Add($"{RitualGenKey} {gen}");
+                world.m_startingKeysChanged = true;
+            }
+        }
+
+        // Silently (re)learn the ritual of every enabled ritual ingredient the player is carrying.
+        // This is the "holding it = knowing it" path — used by the on-spawn backfill and, when
+        // AutoRelearn is on, immediately after a reshuffle so held rituals come back under the new σ.
+        internal static void BackfillRitualsFromInventory(Player player)
+        {
+            var inv = player?.GetInventory();
+            if (inv == null) return;
+            foreach (var invItem in inv.GetAllItems())
+            {
+                string prefab = invItem.m_dropPrefab?.name ?? "";
+                if (string.IsNullOrEmpty(prefab))
+                {
+                    var go = ObjectDB.instance?.m_items?.Find(
+                        g => g.GetComponent<ItemDrop>()?.m_itemData?.m_shared?.m_name == invItem.m_shared?.m_name);
+                    prefab = go?.name ?? "";
+                }
+                if (string.IsNullOrEmpty(prefab)) continue;
+                foreach (var (match, isPrefix, key, _) in RitualItemMap)
+                {
+                    if (IsRitualKnown(player, key)) continue;
+                    if (!Cfg.Rituals.Items.TryGetValue(key, out var r) || !r.Enabled) continue;
+                    bool matches = isPrefix ? prefab.StartsWith(match) : prefab == match;
+                    if (matches) player.m_customData[$"ath_known_{key}"] = "1"; // silent — no toast
+                }
+            }
+        }
+
+        // Wipe this player's discovered rituals and stamp them to the current generation. When
+        // AutoRelearn is on, held ingredients immediately re-teach their (now remapped) rituals.
+        internal static void ForgetAllRituals(Player player, bool showMessage)
+        {
+            if (player == null) return;
+            foreach (var (_, _, key, _) in RitualItemMap)
+                player.m_customData.Remove($"ath_known_{key}");
+            player.m_customData[RitualGenPlayerKey] = RitualGeneration.ToString();
+            if (showMessage)
+                player.Message(MessageHud.MessageType.Center,
+                    "Your knowledge of the rituals wanes like the moon.");
+            if (Cfg.Rituals.AutoRelearn) BackfillRitualsFromInventory(player);
+        }
+
+        // Forget-on-join: if the player's stamp lags the world generation (e.g. they were offline
+        // during a reshuffle), scatter their memory. A fresh/unstamped character is just stamped.
+        internal static void SyncRitualMemory(Player player)
+        {
+            if (player == null) return;
+            string cur = RitualGeneration.ToString();
+            if (!player.m_customData.TryGetValue(RitualGenPlayerKey, out var stamp))
+            { player.m_customData[RitualGenPlayerKey] = cur; return; }
+            if (stamp == cur) return;
+            ForgetAllRituals(player, showMessage: true);
+        }
+
+        // Resolve an offered item prefab to the ritual key it maps to (prefix-aware), or null.
+        internal static string? ResolveIngredientKey(string prefab)
+        {
+            foreach (var (match, isPrefix, key, _) in RitualItemMap)
+                if (isPrefix ? prefab.StartsWith(match) : prefab == match) return key;
+            return null;
+        }
+
+        // The canonical offering prefab for an effect key — the first RitualItemMap entry's match
+        // string. The dispatch in UseHotbarItemPatch keys off exactly these prefabs, so substituting
+        // this lets a remapped offering fire the target effect through the existing branches.
+        internal static string? CanonicalIngredient(string effectKey)
+        {
+            foreach (var (match, _, key, _) in RitualItemMap)
+                if (key == effectKey) return match;
+            return null;
         }
 
         // (prefab, isPrefix, ritualKey, displayName) — order matters for wildcard checks
@@ -1302,6 +1468,67 @@ namespace EnvReporter
                     player.m_customData.Remove($"ath_known_{key}");
                 }
                 args.Context.AddString(target == "all" ? "All rituals forgotten." : $"Forgotten: {target}");
+            });
+
+            // ── pilgrim_shuffle_ritual_map ──────────────────────────────────────────────
+            // Reroll which effect each offering triggers, and scatter every player's memory.
+            // Server-authoritative: the generation is persisted in ZoneSystem global keys (saved
+            // with the world + replicated), then a routed RPC tells every client to forget and
+            // re-derive σ. Players offline during the shuffle forget on their next spawn.
+            new Terminal.ConsoleCommand("pilgrim_shuffle_ritual_map",
+                "pilgrim_shuffle_ritual_map — reroll the ritual item↔effect mapping; all players forget and must relearn", args =>
+            {
+                if (ZNet.instance == null || !ZNet.instance.IsServer())
+                { args.Context.AddString("Run this on the host / dedicated server — the mapping is world-authoritative."); return; }
+                if (!Plugin.Cfg.Rituals.RandomizeMapping)
+                    args.Context.AddString("Note: rituals.randomize_mapping is OFF — the shuffle persists but has no effect until it's enabled.");
+
+                Plugin.RitualGeneration = Plugin.ReadRitualGeneration() + 1;
+                Plugin.WriteRitualGeneration(Plugin.RitualGeneration);
+                // Broadcast to Everybody (incl. this host) so each client forgets + re-derives σ.
+                ZRoutedRpc.instance.InvokeRoutedRPC(ZRoutedRpc.Everybody, "Pilgrim_RitualForget", Plugin.RitualGeneration);
+
+                args.Context.AddString($"Ritual map reshuffled (generation {Plugin.RitualGeneration}). All players forget and must relearn.");
+                args.Context.AddString("Use pilgrim_show_ritual_map to see the new offering→effect table.");
+            });
+
+            // ── pilgrim_reset_ritual_map ────────────────────────────────────────────────
+            // Restore the default (config / un-randomized) mapping for the whole world. Stores the
+            // identity sentinel (generation -1) so σ is identity even while randomize_mapping is on;
+            // persisted + replicated + forget exactly like a reshuffle. pilgrim_shuffle_ritual_map
+            // re-randomizes from here.
+            new Terminal.ConsoleCommand("pilgrim_reset_ritual_map",
+                "pilgrim_reset_ritual_map — restore the default (un-randomized) ritual mapping for all players", args =>
+            {
+                if (ZNet.instance == null || !ZNet.instance.IsServer())
+                { args.Context.AddString("Run this on the host / dedicated server — the mapping is world-authoritative."); return; }
+
+                Plugin.RitualGeneration = Plugin.RitualGenIdentity;
+                Plugin.WriteRitualGeneration(Plugin.RitualGeneration);
+                ZRoutedRpc.instance.InvokeRoutedRPC(ZRoutedRpc.Everybody, "Pilgrim_RitualForget", Plugin.RitualGeneration);
+
+                args.Context.AddString("Ritual map reset to the default (un-randomized) mapping. All players forget and must relearn.");
+                args.Context.AddString("Use pilgrim_shuffle_ritual_map to randomize again.");
+            });
+
+            // ── pilgrim_show_ritual_map ─────────────────────────────────────────────────
+            // Print the current offering→effect mapping under the active permutation σ.
+            new Terminal.ConsoleCommand("pilgrim_show_ritual_map",
+                "pilgrim_show_ritual_map — print the current ritual item→effect mapping", args =>
+            {
+                var sigma = Plugin.RitualPermutation();
+                string genLabel = !Plugin.Cfg.Rituals.RandomizeMapping ? "feature off — default mapping"
+                                : Plugin.RitualGeneration < 0 ? "reset — default mapping"
+                                : $"generation {Plugin.RitualGeneration}";
+                args.Context.AddString($"=== Ritual Map ({genLabel}) ===");
+                var items = Plugin.Cfg.Rituals.Items;
+                foreach (var (_, _, key, display) in Plugin.RitualItemMap)
+                {
+                    string effectKey = sigma.TryGetValue(key, out var ek) ? ek : key;
+                    string effectDesc = items.TryGetValue(effectKey, out var rc) && !string.IsNullOrEmpty(rc.HoverText)
+                        ? rc.HoverText : effectKey;
+                    args.Context.AddString($"  {display,-18} → {effectDesc}");
+                }
             });
 
             // ── pilgrim_ritual_history ─────────────────────────────────────────────────
@@ -3599,11 +3826,16 @@ namespace EnvReporter
             var player = Player.m_localPlayer;
 
             var items = Plugin.Cfg.Rituals.Items;
+            // σ remap: discovery (known-ness) tracks the OFFERING key; the effect shown/grouped is
+            // σ(offering). Identity when the feature is off, so hints read exactly as before.
+            var sigma = Plugin.RitualPermutation();
+            string Eff(string k) => sigma.TryGetValue(k, out var e) ? e : k;
             bool KnownAndEnabled(string key) =>
-                items.TryGetValue(key, out var r) && r.Enabled &&
+                items.TryGetValue(Eff(key), out var r) && r.Enabled &&
                 (player == null || Plugin.IsRitualKnown(player, key));
 
-            // Group known rituals by domain (order within domain = RitualItemMap order)
+            // Group known rituals by domain (order within domain = RitualItemMap order).
+            // Tuple key = the EFFECT key so downstream (structure tag, duration) describes the effect.
             var domainMap = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<(string key, string label, string hoverText)>>();
             var domainOrder = new System.Collections.Generic.List<string>();
             var allKeys   = new System.Collections.Generic.HashSet<string>();
@@ -3613,13 +3845,14 @@ namespace EnvReporter
             foreach (var (_, _, key, display) in Plugin.RitualItemMap)
             {
                 if (!seenKeys.Add(key)) continue;
-                if (!items.TryGetValue(key, out var rc) || !rc.Enabled) continue;
+                string effectKey = Eff(key);
+                if (!items.TryGetValue(effectKey, out var rc) || !rc.Enabled) continue;
                 allKeys.Add(key);
                 if (player != null && Plugin.IsRitualKnown(player, key)) knownKeys.Add(key);
                 if (!KnownAndEnabled(key)) continue;
                 string domain = string.IsNullOrEmpty(rc.Domain) ? "Blessings" : rc.Domain;
                 if (!domainMap.ContainsKey(domain)) { domainMap[domain] = new System.Collections.Generic.List<(string,string,string)>(); domainOrder.Add(domain); }
-                domainMap[domain].Add((key, display, rc.HoverText));
+                domainMap[domain].Add((effectKey, display, rc.HoverText));
             }
 
             if (domainOrder.Count == 0) return;
@@ -3635,7 +3868,7 @@ namespace EnvReporter
             foreach (var (_, _, k, _) in Plugin.RitualItemMap)
             {
                 if (!seenCount.Add(k)) continue;
-                if (!items.TryGetValue(k, out var rc2) || !rc2.Enabled) continue;
+                if (!items.TryGetValue(Eff(k), out var rc2) || !rc2.Enabled) continue;
                 string d = string.IsNullOrEmpty(rc2.Domain) ? "Blessings" : rc2.Domain;
                 if (d != currentDomain) continue;
                 domainTotal++;
@@ -3781,9 +4014,27 @@ namespace EnvReporter
             }
             if (string.IsNullOrEmpty(prefab)) return true;
             var ritualItems = Plugin.Cfg.Rituals.Items;
+
+            // ── σ remap ──────────────────────────────────────────────────────────
+            // Discovery (known-ness) tracks the OFFERING; the effect that fires is σ(offering).
+            // The dispatch below keys off `prefab`, so for a KNOWN offering we swap `prefab` to the
+            // canonical prefab of the remapped effect and let the existing branches run it. The real
+            // offered item is kept in `offeredPrefab` for consumption. When σ is identity (generation 0
+            // / remap off) we leave `prefab` untouched, so behavior is unchanged.
+            string offeredPrefab = prefab;
+            string? ingredientKey = Plugin.ResolveIngredientKey(offeredPrefab);
+            if (ingredientKey != null && Plugin.IsRitualKnown(__instance, ingredientKey))
+            {
+                string effectKey = Plugin.RitualPermutation().TryGetValue(ingredientKey, out var ek) ? ek : ingredientKey;
+                if (effectKey != ingredientKey)
+                    prefab = Plugin.CanonicalIngredient(effectKey) ?? prefab;
+            }
+
+            // Known-ness is checked against the OFFERING (ingredientKey); `enabled` against the effect
+            // (the branch's key). For non-ritual items ingredientKey is null → no branch fires.
             bool RitualEnabled(string key) =>
                 ritualItems.TryGetValue(key, out var r) && r.Enabled &&
-                Plugin.IsRitualKnown(__instance, key);
+                ingredientKey != null && Plugin.IsRitualKnown(__instance, ingredientKey);
             string RitualMsg(string key, string fallback) =>
                 ritualItems.TryGetValue(key, out var r) ? r.Message : fallback;
 
@@ -3829,7 +4080,7 @@ namespace EnvReporter
             float primeMult  = Plugin.PrimeMultiplier(fp);
             float ritualMult = Plugin.RitualMultiplier(fp, __instance) * primeMult;
             void ClearPrime() { var zdo2 = fp.GetComponent<ZNetView>()?.GetZDO(); if (zdo2 != null) zdo2.Set(Plugin.PrimeDayKey, ""); }
-            void Consume(string ritualKey = "", bool clearPrime = true) { CartUpgrade.RemoveByPrefab(__instance.GetInventory(), prefab, 1); Plugin.RitualCooldownRemaining = Plugin.RitualCooldownDuration; if (!string.IsNullOrEmpty(ritualKey)) Plugin.RecordRitualUse(__instance, ritualKey); if (clearPrime) ClearPrime(); }
+            void Consume(string ritualKey = "", bool clearPrime = true) { CartUpgrade.RemoveByPrefab(__instance.GetInventory(), offeredPrefab, 1); Plugin.RitualCooldownRemaining = Plugin.RitualCooldownDuration; if (!string.IsNullOrEmpty(ritualKey)) Plugin.RecordRitualUse(__instance, ritualKey); if (clearPrime) ClearPrime(); }
 
             if (prefab == Plugin.SeekFood)
             {
@@ -3982,10 +4233,12 @@ namespace EnvReporter
                 Consume(legendaryKey); Plugin.ActivateLegendaryWeapon(def, __instance, RitualMsg(legendaryKey, def.DefaultActivateMsg), ritualMult); return false;
             }
 
-            // Catch-all: suppress vanilla for any ritual item so we never see game rejection messages
+            // Catch-all: suppress vanilla for any ritual item so we never see game rejection messages.
+            // Match the real OFFERING (not the σ-remapped prefab) and gate the warning on the offering's
+            // discovery, so an undiscovered offering just shows the hint.
             foreach (var (match, isPrefix, key, _) in Plugin.RitualItemMap)
             {
-                bool matches = isPrefix ? prefab.StartsWith(match) : prefab == match;
+                bool matches = isPrefix ? offeredPrefab.StartsWith(match) : offeredPrefab == match;
                 if (!matches) continue;
                 // Known but config missing "giant" entry — execute if we can, else hint
                 if (ritualItems.TryGetValue(key, out var r) && r.Enabled && Plugin.IsRitualKnown(__instance, key))
@@ -5878,6 +6131,14 @@ namespace EnvReporter
             // Server-authoritative config: clients apply whatever the server sends (handler no-ops on the server)
             ZRoutedRpc.instance.Register<ZPackage>("Pilgrim_CfgSync", (_, pkg) => Plugin.RPC_ReceivePilgrimCfg(pkg));
 
+            // Ritual reshuffle: adopt the new generation and scatter the local player's memory.
+            ZRoutedRpc.instance.Register<int>("Pilgrim_RitualForget", (_, gen) =>
+            {
+                Plugin.RitualGeneration = gen;
+                var lp = Player.m_localPlayer;
+                if (lp != null) Plugin.ForgetAllRituals(lp, showMessage: true);
+            });
+
             // Server-side: look up altar position and reply to requesting peer
             ZRoutedRpc.instance.Register<string, Vector3>("Pilgrim_SeekAltarRequest", (senderPeer, prefabName, refPos) =>
             {
@@ -6071,6 +6332,11 @@ namespace EnvReporter
             Plugin.RegisterCrateRecipe(ObjectDB.instance, ZNetScene.instance);
             if (!Plugin.Cfg.Rituals.Enabled) return;
 
+            // Adopt the world's ritual generation (replicated global key) and forget stale rituals
+            // if we were offline during a reshuffle. A fresh character is simply stamped.
+            Plugin.RitualGeneration = Plugin.ReadRitualGeneration();
+            Plugin.SyncRitualMemory(__instance);
+
             var inv = __instance.GetInventory();
             if (inv == null) return;
 
@@ -6115,6 +6381,21 @@ namespace EnvReporter
                 }
             }
 
+            // "Holding it = knowing it" ritual backfill. This would re-grant rituals the player
+            // deliberately forgot (via a reshuffle) on every respawn — so in the hardcore-rediscovery
+            // mode (RandomizeMapping on + AutoRelearn off) we run it only ONCE per character (a
+            // migration, stamped ath_backfill_done); afterwards rituals are relearned only by actually
+            // re-encountering the ingredient. When AutoRelearn is on (default), or the feature is off,
+            // it runs every spawn as before.
+            bool skipRitualBackfill = Plugin.Cfg.Rituals.RandomizeMapping
+                && !Plugin.Cfg.Rituals.AutoRelearn
+                && __instance.m_customData.ContainsKey("ath_backfill_done");
+            if (!skipRitualBackfill)
+                Plugin.BackfillRitualsFromInventory(__instance);
+            if (Plugin.Cfg.Rituals.RandomizeMapping)
+                __instance.m_customData["ath_backfill_done"] = "1";
+
+            // Cache item-seen backfill always runs every spawn.
             foreach (var invItem in inv.GetAllItems())
             {
                 string prefab = invItem.m_dropPrefab?.name ?? "";
@@ -6125,16 +6406,6 @@ namespace EnvReporter
                     prefab = go?.name ?? "";
                 }
                 if (string.IsNullOrEmpty(prefab)) continue;
-                foreach (var (match, isPrefix, key, _) in Plugin.RitualItemMap)
-                {
-                    if (Plugin.IsRitualKnown(__instance, key)) continue;
-                    if (!Plugin.Cfg.Rituals.Items.TryGetValue(key, out var r) || !r.Enabled) continue;
-                    bool matches = isPrefix ? prefab.StartsWith(match) : prefab == match;
-                    if (matches)
-                        __instance.m_customData[$"ath_known_{key}"] = "1"; // silent — no toast
-                }
-
-                // Backfill item discovery for Pilgrim's Cache
                 __instance.m_customData[Plugin.CrateMetalSeenKey(prefab)] = "1";
             }
         }
@@ -7898,6 +8169,63 @@ namespace EnvReporter
         }
     }
 
+    // Free hammer/hoe durability when a bench that could repair the tool is nearby AND covered —
+    // you're close enough that the bench would do it, so the mod spares you the walk. GetPlaceDurability
+    // is the single drain helper for place + remove (both tools go through it), so a Postfix zeroing
+    // the result covers building/terraforming. Reuses vanilla's own range + roof checks.
+    [HarmonyPatch(typeof(Player), "GetPlaceDurability")]
+    static class FreeToolDurabilityPatch
+    {
+        static void Postfix(Player __instance, ItemDrop.ItemData tool, ref float __result)
+        {
+            if (!Plugin.Cfg.Build.Enabled || !Plugin.Cfg.Build.FreeToolDurabilityNearCoveredBench) return;
+            if (__instance != Player.m_localPlayer) return;
+            if (NearCoveredRepairBench(tool, __instance.transform.position)) __result = 0f;
+        }
+
+        // True if a repair-capable workbench is within its build range of the point (vanilla's building
+        // range check) and is covered — Cover.GetCoverForPoint on its roof check point, exactly as
+        // CraftingStation.CheckUsable. The player need not be under cover; the BENCH does. We target the
+        // workbench directly (the bench that repairs hand tools) because the hammer is craftable with no
+        // station, so deriving the station from the tool's recipe doesn't work for it.
+        internal static bool NearCoveredRepairBench(ItemDrop.ItemData tool, Vector3 pos)
+        {
+            foreach (var st in UnityEngine.Object.FindObjectsOfType<CraftingStation>())
+            {
+                if (st == null || !st.m_canRepair) continue;
+                if (!st.gameObject.name.StartsWith("piece_workbench")) continue;
+                var p = pos; p.y = st.transform.position.y;           // build range is checked on the XZ plane
+                if (Vector3.Distance(st.transform.position, p) >= st.GetStationBuildRange()) continue;
+                if (st.m_craftRequireRoof)
+                {
+                    if (st.m_roofCheckPoint == null) continue;
+                    Cover.GetCoverForPoint(st.m_roofCheckPoint.position, out _, out bool underRoof);
+                    if (!underRoof) continue;
+                }
+                return true;
+            }
+            return false;
+        }
+    }
+
+    // Free hammer durability on repairing structures too, under the same "near a covered bench" rule.
+    // Player.Repair drains the tool directly, so snapshot durability in the Prefix and restore it.
+    [HarmonyPatch(typeof(Player), "Repair")]
+    static class FreeRepairDurabilityPatch
+    {
+        static void Prefix(ItemDrop.ItemData toolItem, out float __state) =>
+            __state = toolItem?.m_durability ?? -1f;
+
+        static void Postfix(Player __instance, ItemDrop.ItemData toolItem, float __state)
+        {
+            if (!Plugin.Cfg.Build.Enabled || !Plugin.Cfg.Build.FreeToolDurabilityNearCoveredBench) return;
+            if (__instance != Player.m_localPlayer || toolItem == null || __state < 0f) return;
+            if (toolItem.m_durability < __state &&
+                FreeToolDurabilityPatch.NearCoveredRepairBench(toolItem, __instance.transform.position))
+                toolItem.m_durability = __state;
+        }
+    }
+
     // ── Config classes ───────────────────────────────────────────────────────
 
     public class BoonsConfig
@@ -8090,6 +8418,10 @@ namespace EnvReporter
         public bool  Enabled         { get; set; } = true;
         // Scales the vanilla hammer reach (5m) for placing, removing, and copying pieces.
         public float ReachMultiplier { get; set; } = 4f;
+        // When true (default), the hammer/hoe lose no durability while within build range of a
+        // COVERED workbench — rewarding a proper roofed workshop. Uses vanilla's own range + roof
+        // checks (CraftingStation build range + Cover.GetCoverForPoint on the roof check point).
+        public bool  FreeToolDurabilityNearCoveredBench { get; set; } = true;
     }
 
     public class BedsConfig
@@ -8140,6 +8472,14 @@ namespace EnvReporter
         public bool   Enabled   { get; set; } = true;
         public float  Cooldown  { get; set; } = 60f;
         public bool   ShowHints { get; set; } = true;
+        // When true, the item↔effect mapping is randomized per-world (organic ritual discovery).
+        // Default off until the feature is proven; see pilgrim_shuffle_ritual_map / pilgrim_show_ritual_map.
+        public bool   RandomizeMapping { get; set; } = false;
+        // When true (default), simply holding a ritual ingredient (re)teaches you its ritual — on
+        // spawn AND immediately after a reshuffle. So a reshuffle only truly forgets rituals whose
+        // ingredient you aren't carrying. Set false for hardcore rediscovery: a reshuffle sticks and
+        // you must re-encounter the ingredient (world pickup, trader buy, chest pull) to relearn.
+        public bool   AutoRelearn { get; set; } = true;
         public float  ComfortPeakMultiplier { get; set; } = 4f;
         // Keys as UnityEngine.KeyCode names.
         public string RelinquishKey { get; set; } = "Z";  // hold to relinquish all active rituals
