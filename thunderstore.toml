@@ -26,10 +26,6 @@ target = "plugins/Pilgrim.dll"
 source = "./CHANGELOG.md"
 target = "CHANGELOG.md"
 
-[[build.copy]]
-source = "./screenshots/fire_wall.png"
-target = "screenshots/fire_wall.png"
-
 [publish]
 repository = "https://thunderstore.io"
 communities = ["valheim"]

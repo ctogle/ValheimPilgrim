@@ -76,6 +76,8 @@ Features can be individually enabled or disabled in the config file. Settings li
 
 ![](https://raw.githubusercontent.com/ctogle/ValheimPilgrim/main/images/seek-birds.png)
 
+![](https://raw.githubusercontent.com/ctogle/ValheimPilgrim/main/images/fire-wall.png)
+
 ## Requirements
 
 - [BepInExPack Valheim](https://thunderstore.io/c/valheim/p/denikson/BepInExPack_Valheim/)
