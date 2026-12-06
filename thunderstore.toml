@@ -15,7 +15,7 @@ ValheimModding-YamlDotNet = "16.3.1"
 
 [build]
 icon = "./icon.png"
-readme = "./README_thunderstore.md"
+readme = "./README.md"
 outdir = "./dist"
 
 [[build.copy]]
