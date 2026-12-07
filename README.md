@@ -78,6 +78,42 @@ Features can be individually enabled or disabled in the config file. Settings li
 
 ![](https://raw.githubusercontent.com/ctogle/ValheimPilgrim/main/images/fire-wall.png)
 
+## Commands
+
+### Boons
+
+| Command | Description |
+|---|---|
+| `pilgrim_boon_xp [n]` | grant boon XP (default 50) |
+| `pilgrim_boon_level [n]` | gain N boon levels (default 1) |
+| `pilgrim_boon_respec` | clear boons and reset to level 1 |
+| `pilgrim_boon_keystone [name]` | grant a keystone by name (no argument lists them) |
+
+### Rituals
+
+| Command | Description |
+|---|---|
+| `pilgrim_show_ritual_map` | print the current offering→effect mapping |
+| `pilgrim_shuffle_ritual_map` | reroll the mapping; all players relearn (host/server) |
+| `pilgrim_reset_ritual_map` | restore the default mapping (host/server) |
+| `pilgrim_ritual_history` | ritual usage history for this character |
+| `pilgrim_forget [ritual\|all]` | reset ritual discovery |
+| `pilgrim_learn [ritual\|all]` | unlock ritual discovery |
+| `pilgrim_ritual_kit` | spawn one of each ritual ingredient into your inventory |
+
+### World
+
+| Command | Description |
+|---|---|
+| `pilgrim_traders` | trader met status and distances |
+| `pilgrim_inspect` | identify the nearest structure and report its composition |
+| `pilgrim_upgrade_cart` | upgrade the nearest cart (or Shift+E on the cart) |
+| `pilgrim_clearenv` | cancel all Pilgrim weather overrides |
+| `pilgrim_envstate` | show the world environment, time of day, raid, and wind |
+| `pilgrim_playerstats` | show all players' stats and party spread |
+
+Other debug and testing commands, not documented: `pilgrim_envlist`, `pilgrim_schedule`, `pilgrim_vfx_list`, `pilgrim_vfx_tune`, `pilgrim_bird`.
+
 ## Requirements
 
 - [BepInExPack Valheim](https://thunderstore.io/c/valheim/p/denikson/BepInExPack_Valheim/)

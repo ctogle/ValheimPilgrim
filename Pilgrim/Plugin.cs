@@ -1323,12 +1323,6 @@ namespace EnvReporter
                 args.Context.AddString("Weather overrides cleared.");
             });
 
-            // ── pilgrim_seek ────────────────────────────────────────────────────
-            new Terminal.ConsoleCommand("pilgrim_seek", "point wind toward next boss altar", args =>
-            {
-                ActivateSeek(args.Context);
-            });
-
             // ── pilgrim_schedule ────────────────────────────────────────────────
             new Terminal.ConsoleCommand("pilgrim_schedule",
                 "pilgrim_schedule [on|off|prob <0-1>|night <e1,e2>|noon <e1,e2>]", args =>
@@ -1354,15 +1348,6 @@ namespace EnvReporter
                         break;
                     default: PrintSchedule(args, s); break;
                 }
-            });
-
-            // ── pilgrim_waterwalk ────────────────────────────────────────────────
-            new Terminal.ConsoleCommand("pilgrim_waterwalk", "walk on water for 2 minutes", args =>
-            {
-                var p = Player.m_localPlayer;
-                if (p == null) { args.Context.AddString("No local player."); return; }
-                Plugin.ActivateWaterWalk(p);
-                args.Context.AddString("Water walk active.");
             });
 
             // ── pilgrim_bird ─────────────────────────────────────────────────────
@@ -1395,30 +1380,6 @@ namespace EnvReporter
                     string dist = found ? $"{Vector3.Distance(player.transform.position, pos):F0}m" : "not found";
                     args.Context.AddString($"  {loc}: met={met}  dist={dist}  pos={pos}");
                 }
-            });
-
-            // ── pilgrim_rituals ─────────────────────────────────────────────────
-            new Terminal.ConsoleCommand("pilgrim_rituals",
-                "list available campfire rituals", args =>
-            {
-                args.Context.AddString("=== Campfire Rituals ===");
-                args.Context.AddString($"  {SeekFood} (Boar Meat)       → Guiding Wind — seek next boss altar");
-                args.Context.AddString($"  Mushroom* (Yellow Mushroom)      → Reset forsaken power cooldown");
-                args.Context.AddString($"  {HomeFood} (Dandelion)      → Guiding Wind — find your bed");
-                args.Context.AddString($"  {FeatherFood} (Feathers)    → Feather Fall — no fall damage 60s");
-                args.Context.AddString($"  Any Trophy                  → Dungeon Seeker — find nearest dungeon");
-                args.Context.AddString($"Global cooldown: {RitualCooldownDuration}s. Hold item in slot 1, look at burning campfire, press 1.");
-            });
-
-            // ── pilgrim_hints ───────────────────────────────────────────────────
-            new Terminal.ConsoleCommand("pilgrim_hints",
-                "pilgrim_hints [on|off] — toggle campfire ritual hover hint text", args =>
-            {
-                bool newVal = args.Args.Length > 1
-                    ? args.Args[1].ToLower() == "on"
-                    : !ShowHintsEnabled;
-                ShowHintsEnabled = newVal;
-                args.Context.AddString($"Ritual hints: {(ShowHintsEnabled ? "ON" : "OFF")}");
             });
 
             // ── pilgrim_learn / pilgrim_forget ──────────────────────────────────────
