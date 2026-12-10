@@ -8251,6 +8251,7 @@ namespace EnvReporter
         public bool   ContemptEnabled   { get; set; } = true;    // "You deal 2x pierce damage."
         public bool   PyrrhicEnabled    { get; set; } = true;    // "Grants favorable boon rolls."
         public bool   EuthanasiaEnabled { get; set; } = true;    // "Your blows slay foes below 20% health."
+        public bool   UngratefulEnabled { get; set; } = true;    // "Grants +50% health regen."
         public float  PyrrhicBaseFactor { get; set; } = 0.3f;    // Pyrrhic multiplies the baseline axis weight by this (lower = stronger rolls)
     }
 

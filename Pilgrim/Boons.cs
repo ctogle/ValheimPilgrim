@@ -88,6 +88,7 @@ namespace EnvReporter
             KeystoneId.Contempt => C.ContemptEnabled,
             KeystoneId.Pyrrhic => C.PyrrhicEnabled,
             KeystoneId.Euthanasia => C.EuthanasiaEnabled,
+            KeystoneId.Ungrateful => C.UngratefulEnabled,
             _ => true,
         };
         // xp to go from level L -> L+1 (gentle exponential so leveling stays regular as per-kill XP grows with biome)
@@ -96,7 +97,7 @@ namespace EnvReporter
     }
 
     // ---- legendaries: "keystones" (the Unique tier). Each is a named on/off effect with its own Harmony hook. ----
-    internal enum KeystoneId { None = 0, Grief = 1, Grace = 2, Conviction = 3, Sonder = 4, Dread = 5, Avarice = 6, Regret = 7, Resent = 8, Wrath = 9, Betrayal = 10, Panic = 11, Nostalgia = 12, Temerity = 13, Contempt = 14, Pyrrhic = 15, Euthanasia = 16 }   // append new ids at the END (persisted)
+    internal enum KeystoneId { None = 0, Grief = 1, Grace = 2, Conviction = 3, Sonder = 4, Dread = 5, Avarice = 6, Regret = 7, Resent = 8, Wrath = 9, Betrayal = 10, Panic = 11, Nostalgia = 12, Temerity = 13, Contempt = 14, Pyrrhic = 15, Euthanasia = 16, Ungrateful = 17 }   // append new ids at the END (persisted)
 
     // Desc = flowery card text; Sheet = plain effect text for the character sheet.
     internal sealed class KeystoneDef { public KeystoneId Id; public string Name, Desc, Sheet; }
@@ -121,6 +122,7 @@ namespace EnvReporter
             [KeystoneId.Contempt]  = new KeystoneDef { Id = KeystoneId.Contempt,  Name = "Contempt",  Desc = "Your voice is hatred transcending diction", Sheet = "Grants 2x pierce damage" },
             [KeystoneId.Pyrrhic]   = new KeystoneDef { Id = KeystoneId.Pyrrhic,   Name = "Pyrrhic",   Desc = "You'll stand at the table while blood fills your shoes", Sheet = "Grants favorable boon rolls" },
             [KeystoneId.Euthanasia]= new KeystoneDef { Id = KeystoneId.Euthanasia,Name = "Euthanasia",Desc = "You are the lessons of death",         Sheet = "Your blows slay foes below 20% health" },
+            [KeystoneId.Ungrateful]= new KeystoneDef { Id = KeystoneId.Ungrateful,Name = "Ungrateful",Desc = "You are the ignorance of youth", Sheet = "Grants +50% health regen" },
         };
         internal static readonly KeystoneId[] All = Def.Keys.ToArray();
         internal static bool Available(KeystoneId id) => Def.ContainsKey(id) && BoonCfg.LegendaryEnabled(id);
@@ -828,7 +830,9 @@ namespace EnvReporter
             var t = st.Totals();
             active.m_damageModifier           = 1f + t[BoonAxis.Damage]    / 100f;  // outgoing attack dmg ×
             active.m_speedModifier            =  t[BoonAxis.MoveSpeed]     / 100f;
-            active.m_healthRegenMultiplier    = 1f + t[BoonAxis.HpRegen]   / 100f;
+            float hpRegen = t[BoonAxis.HpRegen];
+            if (st.HasKeystone(KeystoneId.Ungrateful)) hpRegen += 50f;               // Ungrateful: +50% health regen
+            active.m_healthRegenMultiplier    = 1f + hpRegen / 100f;
             active.m_staminaRegenMultiplier   = 1f + t[BoonAxis.StamRegen] / 100f;
             active.m_addArmor                 =  t[BoonAxis.FlatArmor];
             active.m_modifyAttackSkill        = Skills.SkillType.All;
