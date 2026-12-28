@@ -202,6 +202,7 @@ namespace EnvReporter
         internal static string FireWallFood     => Cfg.Rituals.Items.GetValueOrDefault("fire_wall")?.Item      ?? "FlametalNew";
         internal static string CorpseFood       => Cfg.Rituals.Items.GetValueOrDefault("seek_corpse")?.Item    ?? "Chitin";
         internal static string MistFood         => Cfg.Rituals.Items.GetValueOrDefault("clear_mist")?.Item     ?? "Wisp";
+        internal static string WakeHomeFood     => Cfg.Rituals.Items.GetValueOrDefault("wake_home")?.Item      ?? "Thistle";
         internal static string TreeStandFood    => Cfg.Rituals.Items.GetValueOrDefault("tree_stand")?.Item     ?? "FirCone";
         internal static readonly Dictionary<string, string> TreeStandSeeds = new()
         {
@@ -825,6 +826,7 @@ namespace EnvReporter
         {
             ("BjornMeat",     false, "seek_altar",     "Bear Meat"),
             ("Dandelion",     false, "seek_bed",       "Dandelion"),
+            ("Thistle",       false, "wake_home",      "Thistle"),
             ("Coins",         false, "seek_trader",    "Coins"),
             ("Trophy",        true,  "seek_dungeon",   "Trophy"),
             ("Flint",         false, "seek_player",    "Flint"),
@@ -2114,6 +2116,55 @@ namespace EnvReporter
         }
 
         // ── Home seeker ritual ──────────────────────────────────────────────
+
+        // Wake up at home: the Thistle ritual makes you Homesick (no timer; cleared on death or waking).
+        // While Homesick, any bed sleeps without claiming it or moving your spawn (the Shift+E path), and
+        // waking from a real sleep teleports you to your spawn bed via Player.TeleportTo, so no
+        // portal-style ore/teleportable-item restriction applies.
+        internal static SE_Homesick HomesickSE;
+        internal static bool IsHomesick(Player p) =>
+            p != null && HomesickSE != null && p.GetSEMan().HaveStatusEffect(HomesickSE.NameHash());
+
+        internal const string HomesickKey = "ath_homesick";   // m_customData flag: Homesick survives relog
+
+        internal static void ClearHomesick(Player player)
+        {
+            player.m_customData.Remove(HomesickKey);
+            if (HomesickSE != null) player.GetSEMan().RemoveStatusEffect(HomesickSE.NameHash(), quiet: true);
+        }
+
+        internal static void ActivateHomesick(Player player, string message)
+        {
+            ApplyHomesickSE(player);
+            player.m_customData[HomesickKey] = "1";
+            if (message != null) player.Message(MessageHud.MessageType.Center, message);
+            Log.LogInfo("[Pilgrim] WakeHome: homesick armed");
+        }
+
+        internal static void ApplyHomesickSE(Player player)
+        {
+            if (HomesickSE == null)
+            {
+                HomesickSE = ScriptableObject.CreateInstance<SE_Homesick>();
+                HomesickSE.name      = "SE_Homesick";
+                HomesickSE.m_name    = "Homesick";
+                HomesickSE.m_tooltip = "Sleep in any bed, and wake in your own.";
+                HomesickSE.m_ttl     = 0f;
+            }
+            player.GetSEMan().AddStatusEffect(HomesickSE, resetTime: true);
+        }
+
+        internal static void WakeHome(Player player)
+        {
+            ClearHomesick(player);
+            var profile = Game.instance?.GetPlayerProfile();
+            if (profile == null || !profile.HaveCustomSpawnPoint())
+            { player.Message(MessageHud.MessageType.Center, "You wake, but have no home to return to."); return; }
+            var bedPos = profile.GetCustomSpawnPoint();
+            Log.LogInfo($"[Pilgrim] WakeHome: {player.transform.position} -> {bedPos}");
+            player.AttachStop();
+            player.TeleportTo(bedPos + Vector3.up * 0.5f, player.transform.rotation, true);
+        }
 
         internal static void ActivateHomeSeek(Player player, string message = "The flower carries you home...")
         {
@@ -4002,6 +4053,7 @@ namespace EnvReporter
             bool isRitual = (prefab == Plugin.SeekFood       && RitualEnabled("seek_altar"))
                          || (prefab.StartsWith("Mushroom")  && RitualEnabled("restore_power"))
                          || (prefab == Plugin.HomeFood       && RitualEnabled("seek_bed"))
+                         || (prefab == Plugin.WakeHomeFood   && RitualEnabled("wake_home"))
                          || (prefab == Plugin.FeatherFood    && RitualEnabled("feather_fall"))
                          || (prefab == Plugin.TraderFood     && RitualEnabled("seek_trader"))
                          || (prefab.StartsWith("Trophy")    && RitualEnabled("seek_dungeon"))
@@ -4060,6 +4112,15 @@ namespace EnvReporter
             if (prefab == Plugin.HomeFood)
             {
                 Consume("seek_bed"); Plugin.ActivateHomeSeek(__instance, RitualMsg("seek_bed", "The flower carries you home...")); return false;
+            }
+            if (prefab == Plugin.WakeHomeFood)
+            {
+                var profile = Game.instance?.GetPlayerProfile();
+                if (profile == null || !profile.HaveCustomSpawnPoint())
+                { __instance.Message(MessageHud.MessageType.Center, "You have no bed to wake in."); return false; }
+                if (Plugin.IsHomesick(__instance))
+                { __instance.Message(MessageHud.MessageType.Center, "You already long for home."); return false; }
+                Consume("wake_home"); Plugin.ActivateHomesick(__instance, RitualMsg("wake_home", "You long for home")); return false;
             }
             if (prefab == Plugin.FeatherFood)
             {
@@ -4601,7 +4662,8 @@ namespace EnvReporter
     {
         static void Prefix()
         {
-            if (Plugin.Cfg.Beds.SleepWithoutSpawn && (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)))
+            if ((Plugin.Cfg.Beds.SleepWithoutSpawn && (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)))
+                || Plugin.IsHomesick(Player.m_localPlayer))
                 Plugin._suppressSpawnSet = true;
         }
         static void Postfix()
@@ -4622,10 +4684,62 @@ namespace EnvReporter
         }
     }
 
+    // Sleep-only path: vanilla still shows "Spawn point set" though we blocked it — drop that message.
+    [HarmonyPatch(typeof(Player), "Message")]
+    static class BedSpawnMessagePatch
+    {
+        static bool Prefix(string msg) => !(Plugin._suppressSpawnSet && msg == "$msg_spawnpointset");
+    }
+
     [HarmonyPatch(typeof(PlayerProfile), "SetCustomSpawnPoint")]
     static class PlayerSetSpawnPointPatch
     {
         static bool Prefix() => !Plugin._suppressSpawnSet;
+    }
+
+    // Homesick: wake from a real sleep (SetSleeping true→false, the "good morning" path) → go home.
+    [HarmonyPatch(typeof(Player), "SetSleeping")]
+    static class WakeHomePatch
+    {
+        static void Prefix(Player __instance, out bool __state) => __state = __instance.IsSleeping();
+        static void Postfix(Player __instance, bool sleep, bool __state)
+        {
+            if (sleep || !__state || __instance != Player.m_localPlayer || !Plugin.IsHomesick(__instance)) return;
+            Plugin.WakeHome(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(Player), "OnDeath")]
+    static class HomesickDeathPatch
+    {
+        static void Prefix(Player __instance)
+        {
+            if (__instance == Player.m_localPlayer) Plugin.ClearHomesick(__instance);
+        }
+    }
+
+    // Relog: re-add the Homesick SE if the character data still carries the flag.
+    [HarmonyPatch(typeof(Player), "OnSpawned")]
+    static class HomesickRelogPatch
+    {
+        static void Postfix(Player __instance)
+        {
+            if (__instance == Player.m_localPlayer && __instance.m_customData.ContainsKey(Plugin.HomesickKey))
+                Plugin.ApplyHomesickSE(__instance);
+        }
+    }
+
+    public class SE_Homesick : StatusEffect
+    {
+        public override void Setup(Character character)
+        {
+            base.Setup(character);
+            if (m_icon == null)
+                m_icon = ZNetScene.instance?.GetPrefab("bed")?.GetComponent<Piece>()?.m_icon;
+            if (m_icon == null)
+                m_icon = ObjectDB.instance?.GetItemPrefab("Thistle")?.GetComponent<ItemDrop>()?
+                         .m_itemData?.m_shared?.m_icons?.FirstOrDefault();
+        }
     }
 
     // ── SE_Bountiful ─────────────────────────────────────────────────────────
@@ -8295,6 +8409,7 @@ namespace EnvReporter
                 {
                     ["seek_altar"]    = new RitualItemConfig { Enabled = true, Item = "BjornMeat",    HoverText = "Seek the next altar",       Message = "The wind stirs — {boss} awaits.",                                    Domain = "Navigation" },
                     ["seek_bed"]      = new RitualItemConfig { Enabled = true, Item = "Dandelion",     HoverText = "Seek your bed",              Message = "The flower carries you home...",                                            Domain = "Navigation" },
+                    ["wake_home"]     = new RitualItemConfig { Enabled = true, Item = "Thistle",       HoverText = "Wake up at home",            Message = "You long for home",                 Domain = "Navigation" },
                     ["seek_trader"]   = new RitualItemConfig { Enabled = true, Item = "Coins",         HoverText = "Seek a merchant",            Message = "Gold calls to gold...",                                                     Domain = "Navigation" },
                     ["seek_dungeon"]  = new RitualItemConfig { Enabled = true, Item = "Trophy*",       HoverText = "Seek the nearest dungeon",   Message = "The veil parts — something stirs nearby.",                                 Domain = "Navigation" },
                     ["seek_player"]   = new RitualItemConfig { Enabled = true, Item = "Flint",         HoverText = "Seek a fellow pilgrim",      Message = "Find fellowship.",                                                         Domain = "Navigation" },

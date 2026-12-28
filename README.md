@@ -23,6 +23,7 @@ Features can be individually enabled or disabled in the config file. Settings li
 12. Fire offering rituals:
     - Seek the next altar
     - Seek your bed
+    - Wake up at home
     - Seek a merchant
     - Seek the nearest dungeon
     - Seek a fellow pilgrim
