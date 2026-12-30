@@ -643,6 +643,39 @@ namespace EnvReporter
             player.m_customData[dataKey] = (count + 1).ToString();
         }
 
+        internal static Player? DiscoveryReadyFor;   // the local player whose OnSpawned has run
+
+        // Item → prefab name; falls back to ObjectDB by shared name when m_dropPrefab is null
+        // (common for items generated into loot chests).
+        internal static string ResolveItemPrefab(ItemDrop.ItemData item)
+        {
+            string prefab = item?.m_dropPrefab?.name ?? "";
+            if (!string.IsNullOrEmpty(prefab) || item?.m_shared == null) return prefab;
+            string shared = item.m_shared.m_name ?? "";
+            if (_prefabByShared.TryGetValue(shared, out var cached)) return cached;
+            var match = ObjectDB.instance?.m_items?.Find(
+                go => go.GetComponent<ItemDrop>()?.m_itemData?.m_shared?.m_name == shared);
+            prefab = match?.name ?? "";
+            if (ObjectDB.instance != null) _prefabByShared[shared] = prefab;
+            return prefab;
+        }
+        static readonly Dictionary<string, string> _prefabByShared = new Dictionary<string, string>();
+
+        // Learn any not-yet-known ritual this prefab teaches, and mark it seen for the cache.
+        internal static void DiscoverItem(Player player, string prefab)
+        {
+            foreach (var (match, isPrefix, key, display) in RitualItemMap)
+            {
+                bool matches = isPrefix ? prefab.StartsWith(match) : prefab == match;
+                if (!matches) continue;
+                if (!Cfg.Rituals.Items.TryGetValue(key, out var r) || !r.Enabled) continue;
+                if (IsRitualKnown(player, key)) continue;
+                LearnRitual(player, key, display);
+            }
+            string seen = CrateMetalSeenKey(prefab);
+            if (!player.m_customData.ContainsKey(seen)) player.m_customData[seen] = "1";
+        }
+
         internal static void LearnRitual(Player player, string key, string itemDisplayName)
         {
             if (IsRitualKnown(player, key)) return;
@@ -655,8 +688,7 @@ namespace EnvReporter
             player.Message(MessageHud.MessageType.TopLeft,
                 $"<color=orange>Ritual discovered:</color> {r.HoverText}");
             var centerMsg = $"<color=orange>Ritual discovered</color>\n{r.HoverText}\nOffer <color=yellow>{itemDisplayName}</color> at a burning campfire.";
-            MessageHudTimerPatch.ExtendNextCenter = true;
-            player.Message(MessageHud.MessageType.Center, centerMsg);
+            DiscoveryMessageQueue.Enqueue(centerMsg);
         }
 
         // ── Ritual remap (randomized item↔effect mapping) ────────────────────────
@@ -6337,17 +6369,7 @@ namespace EnvReporter
             var player = __instance as Player;
             if (player == null || player != Player.m_localPlayer) return;
             if (!Plugin.Cfg.Rituals.Enabled) return;
-            string prefab = item.m_dropPrefab?.name ?? "";
-            if (string.IsNullOrEmpty(prefab))
-            {
-                var match = ObjectDB.instance?.m_items?.Find(
-                    go => go.GetComponent<ItemDrop>()?.m_itemData?.m_shared?.m_name == item.m_shared?.m_name);
-                prefab = match?.name ?? "";
-                if (!string.IsNullOrEmpty(prefab))
-                    Plugin.Log.LogInfo($"[Pilgrim] RitualDiscovery: resolved '{prefab}' via ObjectDB (m_dropPrefab was null)");
-                else
-                    Plugin.Log.LogWarning($"[Pilgrim] RitualDiscovery: m_dropPrefab null and ObjectDB lookup failed for '{item.m_shared?.m_name}'");
-            }
+            string prefab = Plugin.ResolveItemPrefab(item);
             if (string.IsNullOrEmpty(prefab)) return;
 
             // Auto-grant Eikthyr power on first trophy pickup — no item stand available yet in early game
@@ -6358,45 +6380,42 @@ namespace EnvReporter
                 Plugin.Log.LogInfo("[Pilgrim] Auto-granted GP_Eikthyr on TrophyEikthyr pickup.");
             }
 
-            foreach (var (match, isPrefix, key, display) in Plugin.RitualItemMap)
-            {
-                bool matches = isPrefix ? prefab.StartsWith(match) : prefab == match;
-                if (!matches) continue;
-                if (!Plugin.Cfg.Rituals.Items.TryGetValue(key, out var r) || !r.Enabled) continue;
-                if (Plugin.IsRitualKnown(player, key)) continue;
-                Plugin.LearnRitual(player, key, display);
-            }
-
-            // Track item discovery for Pilgrim's Cache
-            player.m_customData[Plugin.CrateMetalSeenKey(prefab)] = "1";
+            Plugin.DiscoverItem(player, prefab);
         }
     }
 
-    // Discovery when pulling items from a chest (MoveItemToThis on player inventory)
-    [HarmonyPatch(typeof(Inventory), nameof(Inventory.MoveItemToThis),
-        new System.Type[] { typeof(Inventory), typeof(ItemDrop.ItemData) })]
-    class RitualDiscoveryChestPatch
+    // Discovery for items that reach the inventory any other way: chests (ctrl-click, drag, Take All),
+    // crafting, trading. Every path ends in Inventory.Changed, so scan the player's inventory there.
+    // Gated until this player's OnSpawned has run, so items loaded with the character stay silent
+    // (the spawn backfill handles those).
+    [HarmonyPatch(typeof(Inventory), "Changed")]
+    class RitualDiscoveryInventoryPatch
     {
-        static void Postfix(Inventory __instance, ItemDrop.ItemData item)
+        static void Postfix(Inventory __instance)
         {
             var player = Player.m_localPlayer;
-            if (player == null || __instance != player.GetInventory()) return;
+            if (player == null || Plugin.DiscoveryReadyFor != player || __instance != player.GetInventory()) return;
             if (!Plugin.Cfg.Rituals.Enabled) return;
-            string prefab = item.m_dropPrefab?.name ?? "";
-            if (string.IsNullOrEmpty(prefab)) return;
-            foreach (var (match, isPrefix, key, display) in Plugin.RitualItemMap)
+            foreach (var item in __instance.GetAllItems())
             {
-                bool matches = isPrefix ? prefab.StartsWith(match) : prefab == match;
-                if (!matches) continue;
-                if (!Plugin.Cfg.Rituals.Items.TryGetValue(key, out var r) || !r.Enabled) continue;
-                if (Plugin.IsRitualKnown(player, key)) continue;
-                Plugin.LearnRitual(player, key, display);
+                string prefab = Plugin.ResolveItemPrefab(item);
+                if (!string.IsNullOrEmpty(prefab)) Plugin.DiscoverItem(player, prefab);
             }
-            player.m_customData[Plugin.CrateMetalSeenKey(prefab)] = "1";
         }
     }
 
     // ── Harmony: on load, silently unlock rituals for items already in inventory ──
+
+    // Runs after the backfill below (Priority.Last): from here on, inventory changes announce discoveries.
+    [HarmonyPatch(typeof(Player), "OnSpawned")]
+    [HarmonyPriority(Priority.Last)]
+    class RitualDiscoveryReadyPatch
+    {
+        static void Postfix(Player __instance)
+        {
+            if (__instance == Player.m_localPlayer) Plugin.DiscoveryReadyFor = __instance;
+        }
+    }
 
     [HarmonyPatch(typeof(Player), "OnSpawned")]
     class RitualBackfillPatch
@@ -6622,6 +6641,30 @@ namespace EnvReporter
                 var last = buf[buf.Count - 1];
                 last?.GetType().GetField("time")?.SetValue(last, 8f);
             }
+        }
+    }
+
+    // Center messages replace each other instantly, so several discoveries at once (Take All, one item
+    // teaching two rituals) would show only the last. Queue them and show each for its full 8 s.
+    [HarmonyPatch(typeof(MessageHud), "Update")]
+    static class DiscoveryMessageQueue
+    {
+        const float Hold = 4f;
+        static readonly Queue<string> _q = new Queue<string>();
+        static float _nextAt;
+
+        internal static void Enqueue(string msg) { _q.Enqueue(msg); Pump(); }
+
+        static void Postfix() => Pump();
+
+        static void Pump()
+        {
+            if (_q.Count == 0 || Time.time < _nextAt) return;
+            var player = Player.m_localPlayer;
+            if (player == null) { _q.Clear(); return; }
+            MessageHudTimerPatch.ExtendNextCenter = true;
+            player.Message(MessageHud.MessageType.Center, _q.Dequeue());
+            _nextAt = Time.time + Hold;
         }
     }
 
