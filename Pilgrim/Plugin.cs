@@ -12,7 +12,7 @@ using YamlDotNet.RepresentationModel;
 
 namespace EnvReporter
 {
-    [BepInPlugin("com.ctogle.pilgrim", "Pilgrim", "0.6.2")]
+    [BepInPlugin("com.ctogle.pilgrim", "Pilgrim", "0.6.3")]
     // Soft-dep so BepInEx loads us AFTER ZenItemStands (when present) — otherwise its assembly isn't loaded
     // when our Awake patches run and AccessTools.TypeByName("ZenItemStands.StandInventory") can't resolve.
     [BepInDependency("ZenDragon.ZenItemStands", BepInDependency.DependencyFlags.SoftDependency)]
