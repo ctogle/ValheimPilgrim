@@ -11,8 +11,10 @@ if [ -z "$VERSION" ] || [ -z "$TOKEN" ]; then
     exit 1
 fi
 
-DOTNET="/mnt/c/Program Files/dotnet/dotnet.exe"
-TCLI="/mnt/c/Users/curti/.dotnet/tools/tcli.exe"
+# DOTNET and TCLI can be set in local.env (gitignored); otherwise both are looked up on PATH.
+cd "$(dirname "$0")"
+[ -f local.env ] && . ./local.env
+: "${DOTNET:=dotnet}" "${TCLI:=tcli}"
 
 # Bump version
 sed -i "s/versionNumber = \".*\"/versionNumber = \"$VERSION\"/" thunderstore.toml
